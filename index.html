@@ -53,7 +53,7 @@
         padding: 8px 12px;
         display: flex;
         align-items: center;
-        gap: 12px;
+        gap: 10px;
         flex-wrap: wrap;
       }
 
@@ -72,21 +72,21 @@
       .tool-group {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 6px;
         flex-wrap: wrap;
       }
 
       .slider-box {
         display: flex;
         align-items: center;
-        gap: 5px;
+        gap: 4px;
         font-size: 12px;
         color: #666;
         white-space: nowrap;
       }
 
       .slider-box input[type="range"] {
-        width: 70px;
+        width: 56px;
       }
 
       .slider-box b {
@@ -109,7 +109,7 @@
         background-color: var(--primary-color);
         color: #fff;
         border: none;
-        padding: 8px 12px;
+        padding: 8px 10px;
         border-radius: 4px;
         cursor: pointer;
         font-size: 14px;
@@ -467,7 +467,7 @@
 
       @media (max-width: 1100px) {
         .slider-box input[type="range"] {
-          width: 56px;
+          width: 46px;
         }
       }
 
@@ -498,7 +498,7 @@
       }
 
       .filename-box input {
-        width: 120px;
+        width: 100px;
         padding: 6px 8px;
         border: 1px solid var(--border-color);
         border-radius: 4px;
@@ -648,6 +648,18 @@
             oninput="updateStyles()"
           />
           <b id="val-margin">50px</b>
+        </div>
+        <div class="slider-box">
+          <label for="topMargin">上边距</label>
+          <input
+            type="range"
+            id="topMargin"
+            min="0"
+            max="300"
+            value="50"
+            oninput="updateStyles()"
+          />
+          <b id="val-topMargin">50px</b>
         </div>
         <div class="slider-box">
           <label for="tableFontSize">表格字号</label>
@@ -1602,11 +1614,13 @@ $$
       function updateStyles() {
         const fontSize = document.getElementById("fontSize").value;
         const margin = document.getElementById("margin").value;
+        const topMargin = document.getElementById("topMargin").value;
         const tableFontSize = document.getElementById("tableFontSize").value;
         const tablePadding = document.getElementById("tablePadding").value;
 
         document.getElementById("val-fontSize").innerText = fontSize + "px";
         document.getElementById("val-margin").innerText = margin + "px";
+        document.getElementById("val-topMargin").innerText = topMargin + "px";
         document.getElementById("val-tableFontSize").innerText =
           tableFontSize + "px";
         document.getElementById("val-tablePadding").innerText =
@@ -1622,49 +1636,297 @@ $$
       }
 
       // ---------- 分页算法 ----------
+      // 把独占一行的强制分页标记转成零高度占位块。
+      // 分页计划遇到占位块时会强制换页，占位块本身不会渲染到 PDF。
+      function preprocessPageBreaks(md) {
+        // 避免源码中出现连续的 HTML 注释符号，防止 HTML/JS 解析器误判。
+        const openComment = "<!" + "--";
+        const closeComment = "--" + ">";
+        const markerRe = new RegExp(
+          "^\\\\(?:newpage|pagebreak)$|^/(?:newpage|pagebreak)$|^" +
+            openComment +
+            "\\s*(?:newpage|pagebreak)\\s*" +
+            closeComment +
+            "$",
+          "i",
+        );
+        const sentinel =
+          '<div data-force-pagebreak="1" style="height:0;margin:0;padding:0;line-height:0;overflow:hidden;"></div>';
+        let inFence = false;
+        let fenceChar = "";
+        let fenceLen = 0;
+
+        return md
+          .split(/\r?\n/)
+          .map((line) => {
+            const trimmed = line.trim();
+            const fence = trimmed.match(/^(`{3,}|~{3,})/);
+            if (fence) {
+              const ch = fence[1].charAt(0);
+              const len = fence[1].length;
+              if (!inFence) {
+                inFence = true;
+                fenceChar = ch;
+                fenceLen = len;
+              } else if (ch === fenceChar && len >= fenceLen) {
+                inFence = false;
+              }
+              return line;
+            }
+            if (inFence || /^(?: {4}|\t)/.test(line)) return line;
+            return markerRe.test(trimmed) ? sentinel : line;
+          })
+          .join("\n");
+      }
+
+      // 文字类 block 可以在行边界处切开，避免为了保持整块完整而留下大片空白。
+      function isTextSplitCandidate(el) {
+        const tag = el.tagName;
+        if (!["P", "UL", "OL", "LI", "BLOCKQUOTE", "DIV"].includes(tag))
+          return false;
+        // 结构性内容整体保留；KaTeX 生成的 svg 属于公式内部，不应阻止文字切片。
+        return !Array.from(el.querySelectorAll("table, pre, img, svg")).some(
+          (node) => !node.closest(".katex"),
+        );
+      }
+
+      function getBlockLineHeight(el, fallback) {
+        const lh = parseFloat(getComputedStyle(el).lineHeight);
+        return Number.isFinite(lh) && lh > 0 ? lh : fallback;
+      }
+
+      // 收集一个文字 block 内适合分页的纵向位置。
+      // 这些位置通常是文字行底、列表项边界、公式/图片等原子元素边界。
+      function getTextCutPoints(el, totalHeight) {
+        const elRect = el.getBoundingClientRect();
+        const points = [0, totalHeight];
+        const lineHeight = getBlockLineHeight(el, 20);
+        points.push(Math.min(lineHeight, totalHeight));
+
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            if (!node.nodeValue || !node.nodeValue.trim()) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            const parent = node.parentElement;
+            if (parent && parent.closest(".katex")) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+        while (walker.nextNode()) {
+          const range = document.createRange();
+          range.selectNodeContents(walker.currentNode);
+          Array.from(range.getClientRects()).forEach((r) => {
+            const bottom = r.bottom - elRect.top;
+            if (bottom > 0 && bottom < totalHeight - 0.5) {
+              points.push(Math.ceil(bottom));
+            }
+          });
+        }
+
+        // 公式、图片等视为不可分割元素：只允许在它们前后断开。
+        const atomics = Array.from(
+          el.querySelectorAll(".katex-display, img, svg, table, pre"),
+        ).filter(
+          (node) =>
+            node.classList.contains("katex-display") || !node.closest(".katex"),
+        );
+        atomics.forEach((node) => {
+          const r = node.getBoundingClientRect();
+          const top = r.top - elRect.top;
+          const bottom = r.bottom - elRect.top;
+          if (top > 0 && top < totalHeight - 0.5) points.push(Math.floor(top));
+          if (bottom > 0 && bottom < totalHeight - 0.5)
+            points.push(Math.ceil(bottom));
+        });
+
+        // 列表/引用优先在子项边界断开。
+        if (["UL", "OL", "BLOCKQUOTE"].includes(el.tagName)) {
+          Array.from(el.children).forEach((child) => {
+            const r = child.getBoundingClientRect();
+            const top = r.top - elRect.top;
+            const bottom = r.bottom - elRect.top;
+            if (top > 0 && top < totalHeight - 0.5) points.push(Math.floor(top));
+            if (bottom > 0 && bottom < totalHeight - 0.5)
+              points.push(Math.ceil(bottom));
+          });
+        }
+
+        points.sort((a, b) => a - b);
+        const unique = [];
+        points.forEach((p) => {
+          const v = Math.max(0, Math.min(totalHeight, p));
+          if (!unique.length || v - unique[unique.length - 1] >= 2) {
+            unique.push(v);
+          }
+        });
+        const last = unique[unique.length - 1];
+        if (last === undefined || Math.abs(last - totalHeight) > 0.5) {
+          unique.push(totalHeight);
+        }
+        return unique;
+      }
+
+      function findCutPoint(points, minHeight, maxHeight) {
+        let best = 0;
+        for (const p of points) {
+          if (p >= minHeight - 0.5 && p <= maxHeight + 0.5) best = p;
+        }
+        return best;
+      }
+
       function buildPagePlan(els, tops, heights, pageH) {
         const pages = [];
+        const pageItems = [];
         const n = els.length;
-        let s = 0;
-        while (s < n) {
-          const startTop = tops[s];
-          let j = s;
-          while (j < n) {
-            if (j > s && tops[j] - startTop + heights[j] > pageH) break;
-            j++;
+        const splitPoints = els.map((el, i) =>
+          isTextSplitCandidate(el) ? getTextCutPoints(el, heights[i]) : null,
+        );
+        const minPieces = els.map((el, i) =>
+          Math.min(
+            getBlockLineHeight(el, 20),
+            heights[i],
+            Math.max(8, pageH * 0.5),
+          ),
+        );
+
+        let i = 0;
+        let from = 0;
+        let used = 0;
+        let lastIdx = -1;
+        let lastWasPart = false;
+
+        const flush = () => {
+          if (!pageItems.length) return;
+          pages.push(pageItems.slice());
+          pageItems.length = 0;
+          used = 0;
+          lastIdx = -1;
+          lastWasPart = false;
+        };
+
+        const gapBefore = (idx) => {
+          if (idx <= 0) return 0;
+          return Math.max(
+            0,
+            tops[idx] - (tops[idx - 1] + heights[idx - 1]),
+          );
+        };
+
+        while (i < n) {
+          if (els[i].dataset && els[i].dataset.forcePagebreak === "1") {
+            from = 0;
+            flush();
+            i++;
+            continue;
           }
-          if (j - s > 1 || heights[s] <= pageH) {
-            pages.push({ kind: "whole", start: s, end: j });
-          } else {
-            pages.push({ kind: "slice", idx: s });
+          const h = heights[i];
+          const sameBlockContinuation = lastIdx === i && lastWasPart;
+          const gap =
+            !pageItems.length || sameBlockContinuation ? 0 : gapBefore(i);
+          const remain = pageH - used - gap;
+
+          if (remain <= 0.5) {
+            flush();
+            continue;
           }
-          s = j;
+
+          if (from > 0) {
+            const pts = splitPoints[i] || [h];
+            const candidate = findCutPoint(
+              pts,
+              from + minPieces[i],
+              from + remain,
+            );
+            if (candidate > from) {
+              const piece = Math.min(candidate, h) - from;
+              pageItems.push({ kind: "part", idx: i, from, height: piece });
+              used += gap + piece;
+              from += piece;
+              lastIdx = i;
+              lastWasPart = true;
+              if (from >= h - 0.5) {
+                from = 0;
+                i++;
+                lastWasPart = false;
+              }
+              continue;
+            }
+            flush();
+            continue;
+          }
+
+          if (h <= remain + 0.5) {
+            pageItems.push({ kind: "whole", idx: i });
+            used += gap + h;
+            lastIdx = i;
+            lastWasPart = false;
+            i++;
+            continue;
+          }
+
+          const pts = splitPoints[i];
+          if (pts) {
+            const candidate = findCutPoint(pts, minPieces[i], remain);
+            if (candidate > 0) {
+              const piece = Math.min(candidate, h);
+              pageItems.push({ kind: "part", idx: i, from: 0, height: piece });
+              used += gap + piece;
+              from = piece;
+              lastIdx = i;
+              lastWasPart = true;
+              if (from >= h - 0.5) {
+                from = 0;
+                i++;
+                lastWasPart = false;
+              }
+              continue;
+            }
+          }
+
+          if (pageItems.length) {
+            flush();
+            continue;
+          }
+
+          // 单个 block 超过整页且无法按文字行切开时，沿用像素切片兜底。
+          const piece = Math.min(pageH, h);
+          pageItems.push({ kind: "part", idx: i, from: 0, height: piece });
+          used += piece;
+          from = piece;
+          lastIdx = i;
+          lastWasPart = true;
+          if (from >= h - 0.5) {
+            from = 0;
+            i++;
+            lastWasPart = false;
+          }
         }
+
+        flush();
         return pages;
       }
 
-      // 超过一页的块切分为若干可见片段
-      function makeSlices(el, totalHeight, pageH) {
-        const slices = [];
-        let from = 0;
-        while (from < totalHeight - 0.5) {
-          const cap = Math.min(pageH, totalHeight - from);
-          const wrap = document.createElement("div");
-          wrap.style.cssText =
-            "height:" + cap + "px;overflow:hidden;position:relative;";
-          const inner = el.cloneNode(true);
-          inner.style.marginTop = "-" + from + "px";
-          wrap.appendChild(inner);
-          slices.push(wrap);
-          from += cap;
-        }
-        return slices;
+      function createSliceBlock(el, from, height) {
+        const wrap = document.createElement("div");
+        wrap.className = "pdf-slice";
+        wrap.style.cssText =
+          "height:" + height + "px;overflow:hidden;position:relative;";
+        // 不额外设置 marginTop：前一个 block 的 marginBottom 已提供段间距，
+        // 否则切片容器会形成双倍间距并把内容挤出页面底部。
+        const inner = el.cloneNode(true);
+        inner.style.marginTop = from > 0 ? "-" + from + "px" : "0px";
+        wrap.appendChild(inner);
+        return wrap;
       }
 
-      function createPage(margin) {
+      function createPage(margin, topMargin) {
         const page = document.createElement("div");
         page.className = "pdf-page markdown-body";
-        page.style.padding = margin + "px";
+        page.style.padding =
+          topMargin + "px " + margin + "px " + margin + "px " + margin + "px";
         return page;
       }
 
@@ -1761,6 +2023,8 @@ $$
         const pv = document.getElementById("preview-container");
         const savedScroll = pv ? pv.scrollTop : 0;
         const margin = Number(document.getElementById("margin").value) || 0;
+        const topMargin =
+          Number(document.getElementById("topMargin").value) || 0;
 
         // 1. 离屏测量：与 A4 内容区同宽
         measure.style.width = A4_W_MM * MM2PX - margin * 2 + "px";
@@ -1769,7 +2033,7 @@ $$
         // 注意：占位符必须是不含 HTML/Markdown 特殊字符的纯文本
         // （不能用 \u0000，浏览器解析 innerHTML 时会把 NULL 替换成 U+FFFD）
         const formulas = [];
-        const src = editor.value.replace(
+        const src = preprocessPageBreaks(editor.value).replace(
           /(\$\$[\s\S]+?\$\$)|(\$[^$\n]+?\$)|(\\\[[\s\S]+?\\\])|(\\\([^)\n]+?\\\))/g,
           (m) => {
             formulas.push(m);
@@ -1832,7 +2096,7 @@ $$
 
         pagesWrap.innerHTML = "";
         if (!els.length) {
-          pagesWrap.appendChild(createCard(createPage(margin), 1, 1));
+          pagesWrap.appendChild(createCard(createPage(margin, topMargin), 1, 1));
           document.getElementById("page-info").textContent = "共 1 页";
           fitPreview();
           afterRenderScroll(savedScroll);
@@ -1848,23 +2112,23 @@ $$
         });
 
         // 2. 分页计划
-        const pageH = A4_H_MM * MM2PX - margin * 2 - PAGE_SAFETY;
+        const pageH = A4_H_MM * MM2PX - topMargin - margin - PAGE_SAFETY;
         const plan = buildPagePlan(els, tops, heights, pageH);
 
         // 3. 构建预览
-        plan.forEach((p, idx) => {
-          const page = createPage(margin);
-          if (p.kind === "slice") {
-            makeSlices(els[p.idx], heights[p.idx], pageH).forEach((w) =>
-              page.appendChild(w),
-            );
-          } else {
-            for (let i = p.start; i < p.end; i++) {
-              const c = els[i].cloneNode(true);
-              if (i === p.start) c.style.marginTop = "0";
+        plan.forEach((items, idx) => {
+          const page = createPage(margin, topMargin);
+          items.forEach((item, itemIdx) => {
+            if (item.kind === "part") {
+              page.appendChild(
+                createSliceBlock(els[item.idx], item.from, item.height),
+              );
+            } else {
+              const c = els[item.idx].cloneNode(true);
+              if (itemIdx === 0) c.style.marginTop = "0";
               page.appendChild(c);
             }
-          }
+          });
           pagesWrap.appendChild(createCard(page, idx + 1, plan.length));
         });
 
