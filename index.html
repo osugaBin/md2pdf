@@ -1781,23 +1781,34 @@ $$
         const pages = [];
         const pageItems = [];
         const n = els.length;
-        const splitPoints = els.map((el, i) =>
-          isTextSplitCandidate(el) ? getTextCutPoints(el, heights[i]) : null,
-        );
-        const minPieces = els.map((el, i) =>
-          Math.min(
-            getBlockLineHeight(el, 20),
-            heights[i],
-            Math.max(8, pageH * 0.5),
-          ),
-        );
+        const safePageH = Math.max(120, pageH || 0);
+        const splitPointCache = new Map();
+        const minPieceCache = new Map();
 
-        let i = 0;
-        let from = 0;
-        let used = 0;
-        let lastIdx = -1;
-        let lastWasPart = false;
-
+        const getSplitPoints = (idx) => {
+          if (!splitPointCache.has(idx)) {
+            splitPointCache.set(
+              idx,
+              isTextSplitCandidate(els[idx])
+                ? getTextCutPoints(els[idx], heights[idx])
+                : null,
+            );
+          }
+          return splitPointCache.get(idx);
+        };
+        const getMinPiece = (idx) => {
+          if (!minPieceCache.has(idx)) {
+            minPieceCache.set(
+              idx,
+              Math.min(
+                getBlockLineHeight(els[idx], 20),
+                heights[idx],
+                Math.max(8, safePageH * 0.5),
+              ),
+            );
+          }
+          return minPieceCache.get(idx);
+        };
         const flush = () => {
           if (!pageItems.length) return;
           pages.push(pageItems.slice());
@@ -1806,7 +1817,6 @@ $$
           lastIdx = -1;
           lastWasPart = false;
         };
-
         const gapBefore = (idx) => {
           if (idx <= 0) return 0;
           return Math.max(
@@ -1815,46 +1825,105 @@ $$
           );
         };
 
+        let i = 0;
+        let from = 0;
+        let used = 0;
+        let lastIdx = -1;
+        let lastWasPart = false;
+        let guard = 0;
+        const maxGuard = Math.max(1000, n * 40 + 100);
+
         while (i < n) {
+          // 任何意外情况下都强制推进，避免 UI 主线程死循环。
+          if (++guard > maxGuard) {
+            flush();
+            for (; i < n; i++) {
+              if (els[i].dataset && els[i].dataset.forcePagebreak === "1")
+                continue;
+              pages.push([{ kind: "whole", idx: i }]);
+            }
+            break;
+          }
+
           if (els[i].dataset && els[i].dataset.forcePagebreak === "1") {
             from = 0;
             flush();
             i++;
             continue;
           }
-          const h = heights[i];
-          const sameBlockContinuation = lastIdx === i && lastWasPart;
-          const gap =
-            !pageItems.length || sameBlockContinuation ? 0 : gapBefore(i);
-          const remain = pageH - used - gap;
 
-          if (remain <= 0.5) {
-            flush();
+          const h = heights[i];
+          if (h <= 0) {
+            i++;
             continue;
           }
 
-          if (from > 0) {
-            const pts = splitPoints[i] || [h];
-            const candidate = findCutPoint(
-              pts,
-              from + minPieces[i],
-              from + remain,
-            );
-            if (candidate > from) {
-              const piece = Math.min(candidate, h) - from;
-              pageItems.push({ kind: "part", idx: i, from, height: piece });
-              used += gap + piece;
-              from += piece;
-              lastIdx = i;
-              lastWasPart = true;
-              if (from >= h - 0.5) {
-                from = 0;
-                i++;
-                lastWasPart = false;
-              }
+          const sameBlockContinuation = lastIdx === i && lastWasPart;
+          let gap = !pageItems.length || sameBlockContinuation ? 0 : gapBefore(i);
+          let remain = safePageH - used - gap;
+          if (remain <= 0.5) {
+            if (pageItems.length) {
+              flush();
               continue;
             }
-            flush();
+            gap = 0;
+            remain = safePageH;
+          }
+
+          const minPiece = getMinPiece(i);
+          const pushPart = (piece, usedGap) => {
+            const clipped = Math.max(0, Math.min(piece, h - from));
+            if (clipped <= 0) {
+              from = 0;
+              i++;
+              lastWasPart = false;
+              return;
+            }
+            pageItems.push({ kind: "part", idx: i, from, height: clipped });
+            used += usedGap + clipped;
+            from += clipped;
+            lastIdx = i;
+            if (from >= h - 0.5) {
+              from = 0;
+              i++;
+              lastWasPart = false;
+            } else {
+              lastWasPart = true;
+            }
+          };
+
+          if (from > 0) {
+            const remaining = h - from;
+            // 尾部不足一行时直接收尾，否则会在空页上反复找不到切点而卡死。
+            if (
+              remaining <= minPiece + 0.5 &&
+              remaining <= remain + 0.5
+            ) {
+              pushPart(remaining, gap);
+              continue;
+            }
+
+            const pts = getSplitPoints(i) || [h];
+            const candidate = findCutPoint(
+              pts,
+              from + minPiece,
+              from + remain,
+            );
+            if (candidate > from + 0.5) {
+              let piece = Math.min(candidate, h) - from;
+              if (h - from - piece <= minPiece && h - from <= remain + 0.5) {
+                piece = h - from;
+              }
+              pushPart(piece, gap);
+              continue;
+            }
+
+            if (pageItems.length) {
+              flush();
+              continue;
+            }
+            // 空页仍找不到切点：强制切一片，保证 i/from 至少有一个前进。
+            pushPart(Math.min(safePageH, remaining), 0);
             continue;
           }
 
@@ -1867,21 +1936,13 @@ $$
             continue;
           }
 
-          const pts = splitPoints[i];
+          const pts = getSplitPoints(i);
           if (pts) {
-            const candidate = findCutPoint(pts, minPieces[i], remain);
-            if (candidate > 0) {
-              const piece = Math.min(candidate, h);
-              pageItems.push({ kind: "part", idx: i, from: 0, height: piece });
-              used += gap + piece;
-              from = piece;
-              lastIdx = i;
-              lastWasPart = true;
-              if (from >= h - 0.5) {
-                from = 0;
-                i++;
-                lastWasPart = false;
-              }
+            const candidate = findCutPoint(pts, minPiece, remain);
+            if (candidate > 0.5) {
+              let piece = Math.min(candidate, h);
+              if (h - piece <= minPiece && h <= remain + 0.5) piece = h;
+              pushPart(piece, gap);
               continue;
             }
           }
@@ -1890,19 +1951,7 @@ $$
             flush();
             continue;
           }
-
-          // 单个 block 超过整页且无法按文字行切开时，沿用像素切片兜底。
-          const piece = Math.min(pageH, h);
-          pageItems.push({ kind: "part", idx: i, from: 0, height: piece });
-          used += piece;
-          from = piece;
-          lastIdx = i;
-          lastWasPart = true;
-          if (from >= h - 0.5) {
-            from = 0;
-            i++;
-            lastWasPart = false;
-          }
+          pushPart(Math.min(safePageH, h), 0);
         }
 
         flush();
@@ -2112,7 +2161,10 @@ $$
         });
 
         // 2. 分页计划
-        const pageH = A4_H_MM * MM2PX - topMargin - margin - PAGE_SAFETY;
+        const pageH = Math.max(
+          200,
+          A4_H_MM * MM2PX - topMargin - margin - PAGE_SAFETY,
+        );
         const plan = buildPagePlan(els, tops, heights, pageH);
 
         // 3. 构建预览
