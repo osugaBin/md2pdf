@@ -1742,6 +1742,22 @@ $$
             points.push(Math.ceil(bottom));
         });
 
+        // KaTeX 的上下边都可能超出普通文字行高：顶底都作为切点，
+        // 且顶底之间禁止切开，避免续页时公式上部或下部被截掉。
+        const katexBoxes = [];
+        el.querySelectorAll(".katex").forEach((node) => {
+          const r = node.getBoundingClientRect();
+          const top = Math.max(0, Math.floor(r.top - elRect.top));
+          const bottom = Math.min(
+            totalHeight,
+            Math.ceil(r.bottom - elRect.top),
+          );
+          if (bottom > 0 && top < totalHeight - 0.5) {
+            points.push(top, bottom);
+            katexBoxes.push({ top, bottom });
+          }
+        });
+
         // 列表/引用优先在子项边界断开。
         if (["UL", "OL", "BLOCKQUOTE"].includes(el.tagName)) {
           Array.from(el.children).forEach((child) => {
@@ -1766,12 +1782,22 @@ $$
         if (last === undefined || Math.abs(last - totalHeight) > 0.5) {
           unique.push(totalHeight);
         }
+
+        // 禁止在 KaTeX 内部切：顶边和底边可以切，中间的切点全部跳过。
+        const avoid = new Set();
+        katexBoxes.forEach(({ top, bottom }) => {
+          unique.forEach((p) => {
+            if (p > top + 0.5 && p < bottom - 0.5) avoid.add(p);
+          });
+        });
+        unique.avoid = avoid;
         return unique;
       }
 
       function findCutPoint(points, minHeight, maxHeight) {
         let best = 0;
         for (const p of points) {
+          if (points.avoid && points.avoid.has(p)) continue;
           if (p >= minHeight - 0.5 && p <= maxHeight + 0.5) best = p;
         }
         return best;
@@ -1782,6 +1808,7 @@ $$
         const pageItems = [];
         const n = els.length;
         const safePageH = Math.max(120, pageH || 0);
+        const tailTolerance = 24;
         const splitPointCache = new Map();
         const minPieceCache = new Map();
 
@@ -1897,7 +1924,7 @@ $$
             // 尾部不足一行时直接收尾，否则会在空页上反复找不到切点而卡死。
             if (
               remaining <= minPiece + 0.5 &&
-              remaining <= remain + 0.5
+              remaining <= remain + tailTolerance
             ) {
               pushPart(remaining, gap);
               continue;
@@ -1911,7 +1938,10 @@ $$
             );
             if (candidate > from + 0.5) {
               let piece = Math.min(candidate, h) - from;
-              if (h - from - piece <= minPiece && h - from <= remain + 0.5) {
+              if (
+                h - from - piece <= minPiece &&
+                h - from <= remain + tailTolerance
+              ) {
                 piece = h - from;
               }
               pushPart(piece, gap);
@@ -1941,7 +1971,8 @@ $$
             const candidate = findCutPoint(pts, minPiece, remain);
             if (candidate > 0.5) {
               let piece = Math.min(candidate, h);
-              if (h - piece <= minPiece && h <= remain + 0.5) piece = h;
+              if (h - piece <= minPiece && h <= remain + tailTolerance)
+                piece = h;
               pushPart(piece, gap);
               continue;
             }
